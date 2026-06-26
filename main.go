@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	ListenAddr    = ":8080"
+	ListenAddr    = ":80"
 	MaxUploadSize = 1024 * 1024 * 1024 // 1 GB
 )
 
