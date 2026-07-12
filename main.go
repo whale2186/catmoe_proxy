@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/wabarc/go-catbox"
 )
@@ -30,6 +32,7 @@ func main() {
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/upload", uploadHandler)
 	mux.HandleFunc("/upload/raw", rawUploadHandler)
+	mux.HandleFunc("/fetch", fetchHandler)
 
 	fmt.Println("Listening on http://localhost" + ListenAddr)
 
@@ -142,11 +145,82 @@ func rawUploadHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func fetchHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		errorJSON(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	rawURL := r.URL.Query().Get("url")
+	if rawURL == "" {
+		errorJSON(w, http.StatusBadRequest, "missing query parameter 'url'")
+		return
+	}
+
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || !allowedFetchHost(parsed.Hostname()) {
+		errorJSON(w, http.StatusBadRequest, "unsupported fetch url")
+		return
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		errorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("User-Agent", "catmoe-proxy/1.0")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		errorJSON(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errorJSON(w, http.StatusBadGateway, fmt.Sprintf("download failed with HTTP %d", resp.StatusCode))
+		return
+	}
+
+	if resp.ContentLength > MaxUploadSize {
+		errorJSON(w, http.StatusRequestEntityTooLarge, "file is too large")
+		return
+	}
+
+	contentType := resp.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+
+	w.Header().Set("Content-Type", contentType)
+	if resp.ContentLength >= 0 {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", resp.ContentLength))
+	}
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, MaxUploadSize))
+}
+
+func allowedFetchHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "files.catbox.moe", "litter.catbox.moe":
+		return true
+	default:
+		return false
+	}
+}
+
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, HEAD, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "*")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Type")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
